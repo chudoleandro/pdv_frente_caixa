@@ -42,6 +42,50 @@
       overflow-x: hidden;
     }
 
+    .licenca-bloqueio-screen {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: linear-gradient(135deg, #1e2024 0%, #3d1414 100%);
+      color: #ffffff;
+    }
+
+    .licenca-bloqueio-card {
+      width: 100%;
+      max-width: 440px;
+      background: #181a1f;
+      border: 2px solid var(--danger);
+      border-radius: 10px;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 12px;
+      box-shadow: 0 22px 50px rgba(0, 0, 0, 0.65);
+    }
+
+    .licenca-bloqueio-titulo {
+      font-size: 1.25rem;
+      font-weight: 800;
+      color: #fca5a5;
+    }
+
+    .licenca-bloqueio-msg {
+      font-size: 0.9rem;
+      color: #f8fafc;
+      line-height: 1.45;
+    }
+
+    .licenca-bloqueio-sub {
+      font-size: 0.78rem;
+      color: #94a3b8;
+    }
+
     .login-screen {
       flex: 1;
       display: flex;
@@ -853,6 +897,19 @@
   </style>
 </head>
 <body>
+  <section id="licencaBloqueioScreen" class="licenca-bloqueio-screen">
+    <div class="licenca-bloqueio-card">
+      <div style="font-size:2.2rem;">🔒</div>
+      <div class="licenca-bloqueio-titulo">Frente de Caixa Bloqueada</div>
+      <div id="licencaBloqueioMsg" class="licenca-bloqueio-msg">
+        Verificando licença do sistema...
+      </div>
+      <div class="licenca-bloqueio-sub">
+        O sistema é liberado automaticamente quando a licença estiver ativa e em dia.
+      </div>
+    </div>
+  </section>
+
   <section id="loginScreen" class="login-screen">
     <form class="login-card" onsubmit="efetuarLoginEabrirCaixa(event)">
       <div class="login-brand">
@@ -1341,6 +1398,12 @@ self.addEventListener('fetch', (event) => {
     const DB_SESSAO_CAIXA = 'pdv_mercado_sessao_caixa_v1';
     const DB_ABERTURAS_CAIXA = 'pdv_mercado_aberturas_caixa_v1';
     const DB_MOV_CAIXA = 'pdv_mercado_mov_caixa_v1';
+    const DB_LICENCA_PDV_KEY = 'pdv_mercado_id_licenca_v1';
+
+    let idLicencaDetectada = '';
+    let unsubLicencaCaixa = null;
+    let licencaCaixaEmDia = false;
+    let motivoBloqueioCaixa = 'Verificando licença do sistema...';
 
     const FORMAS_PADRAO = [
       { id: 'Pix', nome: 'Pix', icone: '💠', ativo: true, detalhe: '', pixQrCodeBase64: '' },
@@ -1380,6 +1443,112 @@ self.addEventListener('fetch', (event) => {
 
     function somenteDigitos(v) {
       return String(v || '').replace(/\D/g, '');
+    }
+
+    function resolverIdLicencaAutomatico(docData) {
+      const params = new URLSearchParams(window.location.search);
+      const daUrl = (params.get('licenca') || params.get('idLicenca') || '').trim();
+      if (daUrl) {
+        localStorage.setItem(DB_LICENCA_PDV_KEY, daUrl);
+        return daUrl;
+      }
+
+      const doLocal = (localStorage.getItem(DB_LICENCA_PDV_KEY) || '').trim();
+      if (doLocal) {
+        return doLocal;
+      }
+
+      const doEstado = String(docData?.idLicenca || '').trim();
+      if (doEstado) {
+        localStorage.setItem(DB_LICENCA_PDV_KEY, doEstado);
+        return doEstado;
+      }
+
+      return '';
+    }
+
+    function avaliarLicencaCaixa(data) {
+      if (!data) {
+        return { valida: false, motivo: 'Licença não encontrada ou ainda não vinculada ao sistema.' };
+      }
+      const ativa = Boolean(data.ativo ?? data.ativa);
+      if (!ativa) {
+        return { valida: false, motivo: 'Licença inativa ou bloqueada. Entre em contato com a administração.' };
+      }
+      const dtVenc = data.dataVencimento?.toDate
+        ? data.dataVencimento.toDate()
+        : (data.dataVencimento ? new Date(data.dataVencimento) : null);
+
+      if (dtVenc && !Number.isNaN(dtVenc.getTime()) && dtVenc.getTime() < Date.now()) {
+        return {
+          valida: false,
+          motivo: `Mensalidade vencida em ${dtVenc.toLocaleDateString('pt-BR')}. Regularize para liberar o caixa.`
+        };
+      }
+      return { valida: true, motivo: 'Licença ativa e em dia.' };
+    }
+
+    function aplicarEstadoLicencaNaCaixa() {
+      const bloqueioScreen = document.getElementById('licencaBloqueioScreen');
+      const bloqueioMsg = document.getElementById('licencaBloqueioMsg');
+
+      if (!licencaCaixaEmDia) {
+        if (sessaoCaixa) {
+          sessaoCaixa = null;
+          localStorage.removeItem(DB_SESSAO_CAIXA);
+        }
+        if (bloqueioScreen) bloqueioScreen.style.display = 'flex';
+        if (bloqueioMsg) bloqueioMsg.textContent = motivoBloqueioCaixa;
+        document.getElementById('loginScreen').style.display = 'none';
+        document.getElementById('pdvApp').style.display = 'none';
+        document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+        return;
+      }
+
+      if (bloqueioScreen) bloqueioScreen.style.display = 'none';
+      sincronizarVisibilidadeTela();
+    }
+
+    function iniciarMonitoramentoLicencaCaixa(docData) {
+      const novoId = resolverIdLicencaAutomatico(docData);
+      if (!dbFirestore) return;
+
+      if (!novoId) {
+        idLicencaDetectada = '';
+        if (unsubLicencaCaixa) {
+          unsubLicencaCaixa();
+          unsubLicencaCaixa = null;
+        }
+        licencaCaixaEmDia = false;
+        motivoBloqueioCaixa = 'Nenhuma licença ativa encontrada para este terminal.';
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
+
+      if (novoId === idLicencaDetectada && unsubLicencaCaixa) {
+        return;
+      }
+
+      idLicencaDetectada = novoId;
+      if (unsubLicencaCaixa) {
+        unsubLicencaCaixa();
+        unsubLicencaCaixa = null;
+      }
+
+      unsubLicencaCaixa = dbFirestore
+        .collection('licencas_pdv')
+        .doc(idLicencaDetectada)
+        .onSnapshot((snap) => {
+          const res = avaliarLicencaCaixa(snap.exists ? snap.data() : null);
+          licencaCaixaEmDia = res.valida;
+          motivoBloqueioCaixa = res.motivo;
+          aplicarEstadoLicencaNaCaixa();
+        }, (err) => {
+          console.error('Erro ao consultar licença na frente de caixa:', err);
+          licencaCaixaEmDia = false;
+          motivoBloqueioCaixa = 'Não foi possível validar a licença do sistema.';
+          aplicarEstadoLicencaNaCaixa();
+        });
     }
 
     function formatarCpf(valor) {
@@ -1592,7 +1761,7 @@ self.addEventListener('fetch', (event) => {
     }
 
     async function salvarNoFirestore() {
-      if (!docEstadoRef || aplicandoSnapshotRemoto) return;
+      if (!docEstadoRef || aplicandoSnapshotRemoto || !licencaCaixaEmDia) return;
       try {
         await docEstadoRef.set({
           produtos,
@@ -1603,6 +1772,7 @@ self.addEventListener('fetch', (event) => {
           sessaoCaixa,
           aberturasCaixa,
           movCaixa,
+          idLicenca: idLicencaDetectada || null,
           atualizadoEm: new Date().toISOString()
         }, { merge: true });
       } catch (err) {
@@ -1696,13 +1866,14 @@ self.addEventListener('fetch', (event) => {
           localStorage.setItem(DB_MOV_CAIXA, JSON.stringify(movCaixa));
         }
 
+        iniciarMonitoramentoLicencaCaixa(data);
         normalizarEstadoLocal();
         atualizarRelogioBanner();
         renderEstabelecimentoHeader();
         atualizarPreviewItem();
         renderListaEsquerda();
         renderCarrinho();
-        sincronizarVisibilidadeTela();
+        aplicarEstadoLicencaNaCaixa();
       } finally {
         aplicandoSnapshotRemoto = false;
       }
@@ -1715,6 +1886,7 @@ self.addEventListener('fetch', (event) => {
           if (snap.exists) {
             aplicarDadosRemotos(snap.data());
           } else {
+            iniciarMonitoramentoLicencaCaixa(null);
             salvarNoFirestore();
           }
         },
@@ -1791,6 +1963,11 @@ self.addEventListener('fetch', (event) => {
     }
 
     function sincronizarVisibilidadeTela() {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
+
       const loginScreen = document.getElementById('loginScreen');
       const pdvApp = document.getElementById('pdvApp');
       const caixaValido = !!(
@@ -1822,6 +1999,11 @@ self.addEventListener('fetch', (event) => {
 
     function efetuarLoginEabrirCaixa(e) {
       e.preventDefault();
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
+
       carregarDadosExternos();
       esconderErroLogin();
 
@@ -1888,6 +2070,10 @@ self.addEventListener('fetch', (event) => {
     }
 
     function abrirConferenciaFechamento() {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
       if (!sessaoCaixa || !sessaoCaixa.aberto) {
         sincronizarVisibilidadeTela();
         return;
@@ -2104,6 +2290,10 @@ self.addEventListener('fetch', (event) => {
     }
 
     function baixarPdfFechamento() {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
       if (!sessaoCaixa || !sessaoCaixa.aberto) {
         sincronizarVisibilidadeTela();
         return;
@@ -2126,6 +2316,10 @@ self.addEventListener('fetch', (event) => {
     }
 
     function confirmarEncerramentoCaixa() {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
       if (!sessaoCaixa || !sessaoCaixa.aberto) {
         sincronizarVisibilidadeTela();
         return;
@@ -2151,6 +2345,10 @@ self.addEventListener('fetch', (event) => {
     }
 
     function abrirModalMovCaixa(tipo) {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
       if (!sessaoCaixa || !sessaoCaixa.aberto) {
         sincronizarVisibilidadeTela();
         return;
@@ -2184,6 +2382,10 @@ self.addEventListener('fetch', (event) => {
 
     function salvarMovimentacaoCaixa(e) {
       e.preventDefault();
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
       if (!sessaoCaixa || !sessaoCaixa.aberto) return;
 
       const tipo = document.getElementById('tipoMovCaixa').value;
@@ -2296,6 +2498,10 @@ self.addEventListener('fetch', (event) => {
     }
 
     function adicionarItemSelecionado() {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
       const termo = document.getElementById('buscaInput').value.trim();
       const qtd = Math.max(1, parseInt(document.getElementById('qtdInput').value, 10) || 1);
       const match = produtoSelecionadoId
@@ -2322,6 +2528,10 @@ self.addEventListener('fetch', (event) => {
     }
 
     function addCarrinho(prodId, qtdAdd = 1) {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return false;
+      }
       const prod = produtos.find(p => p.id === prodId);
       if (!prod || Number(prod.estoque || 0) <= 0) return false;
 
@@ -2349,6 +2559,10 @@ self.addEventListener('fetch', (event) => {
     }
 
     function alterarQtd(prodId, delta) {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
       const item = carrinho.find(i => i.id === prodId);
       const prod = produtos.find(p => p.id === prodId);
       if (!item || !prod) return;
@@ -2448,6 +2662,10 @@ self.addEventListener('fetch', (event) => {
     }
 
     function abrirModalFormaPagamento() {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
       if (!sessaoCaixa || !sessaoCaixa.aberto) {
         sincronizarVisibilidadeTela();
         return;
@@ -2569,6 +2787,10 @@ self.addEventListener('fetch', (event) => {
     }
 
     function finalizarVenda() {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
       if (!sessaoCaixa || !sessaoCaixa.aberto) {
         sincronizarVisibilidadeTela();
         return;
@@ -2760,12 +2982,16 @@ self.addEventListener('fetch', (event) => {
     }
 
     function openModal(id) {
+      if (!licencaCaixaEmDia) {
+        aplicarEstadoLicencaNaCaixa();
+        return;
+      }
       document.getElementById(id).classList.add('open');
     }
 
     function closeModal(id) {
       document.getElementById(id).classList.remove('open');
-      if (sessaoCaixa && sessaoCaixa.aberto) {
+      if (licencaCaixaEmDia && sessaoCaixa && sessaoCaixa.aberto) {
         document.getElementById('buscaInput')?.focus();
       }
     }
@@ -2777,7 +3003,7 @@ self.addEventListener('fetch', (event) => {
       atualizarPreviewItem();
       renderListaEsquerda();
       renderCarrinho();
-      sincronizarVisibilidadeTela();
+      aplicarEstadoLicencaNaCaixa();
     }
 
     document.getElementById('buscaInput').addEventListener('input', () => {
@@ -2800,6 +3026,10 @@ self.addEventListener('fetch', (event) => {
     });
 
     document.addEventListener('keydown', (e) => {
+      if (!licencaCaixaEmDia) {
+        e.preventDefault();
+        return;
+      }
       if (!sessaoCaixa || !sessaoCaixa.aberto) return;
       if (e.key === 'F2') { e.preventDefault(); document.getElementById('buscaInput').focus(); }
       if (e.key === 'F3') { e.preventDefault(); abrirModalFormaPagamento(); }
@@ -2828,6 +3058,9 @@ self.addEventListener('fetch', (event) => {
     window.addEventListener('focus', atualizarTudo);
 
     atualizarTudo();
+    iniciarMonitoramentoLicencaCaixa({
+      idLicenca: localStorage.getItem(DB_LICENCA_PDV_KEY) || ''
+    });
     iniciarListenerFirestore();
   </script>
 </body>
